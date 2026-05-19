@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>랜덤 이미지 뷰어</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* 터치 시 파란색 하이라이트 잔상 제거 및 스크롤 방지 */
+        body {
+            -webkit-tap-highlight-color: transparent;
+            user-select: none;
+            touch-action: manipulation;
+            overflow: hidden;
+            background-color: #000000;
+        }
+        /* 이미지 비율 유지 및 중앙 정렬 */
+        .img-container img {
+            max-width: 100%;
+            max-height: 100%;
+            object-fit: contain;
+        }
+    </style>
+</head>
+<body class="flex flex-col items-center justify-center min-h-screen text-white font-sans">
+
+    <!-- 메인 이미지 컨테이너 -->
+    <div id="app-container" class="relative w-full h-screen flex items-center justify-center cursor-pointer">
+        
+        <!-- 우측 상단 전체화면 텍스트 버튼 -->
+        <button id="fullscreen-btn" class="absolute top-6 right-6 z-50 bg-black/60 hover:bg-neutral-900 border border-neutral-800 px-5 py-2.5 rounded-full text-xs font-semibold tracking-wider text-neutral-200 transition-all duration-200 focus:outline-none focus:ring-1 focus:ring-neutral-700 active:scale-95" title="전체화면 토글">
+            <span id="fullscreen-text">전체화면</span>
+        </button>
+
+        <!-- 실제 이미지가 렌더링되는 영역 -->
+        <div class="img-container w-full h-full p-4 flex items-center justify-center">
+            <!-- 초기 이미지는 루트의 00.jpg를 바라봅니다. -->
+            <img id="viewer-image" src="00.jpg" alt="최초 이미지" class="shadow-2xl max-w-full max-h-full rounded-lg transition-transform duration-100 ease-in-out" onerror="handleImageError(this)">
+            
+            <!-- 이미지 로드 오류 발생 시 대체 텍스트 표시용 -->
+            <div id="error-fallback" class="hidden absolute text-center text-gray-500 text-sm bg-neutral-900 p-6 rounded-lg border border-neutral-800">
+                <p class="text-amber-500 font-bold mb-2">⚠ 이미지를 불러올 수 없습니다.</p>
+                <p class="text-xs">경로를 확인해주세요: <span id="failed-path" class="text-blue-400"></span></p>
+            </div>
+        </div>
+
+        <!-- 화면 중앙 일시정지/재생 피드백 아이콘 오버레이 -->
+        <div id="pause-overlay" class="absolute inset-0 flex items-center justify-center bg-black/30 opacity-0 transition-opacity duration-200 pointer-events-none z-30">
+            <div class="bg-black/80 p-5 rounded-full border border-neutral-700">
+                <svg id="overlay-icon" class="w-12 h-12 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                    <!-- 재생 모양 아이콘 (기본값) -->
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"></path>
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
+                </svg>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- 설정 ---
+        const IMG_FOLDER = 'img/';
+        const DEFAULT_START_IMAGE = '00.jpg'; // 루트 디렉토리에 위치
+        
+        // 탐색된 실제 이미지 목록 (자동 스캔을 통해 채워짐)
+        const imageList = [];
+        const preloadedImages = {};     // 사전 로드된 Image 객체 보관소
+        const speedMs = 50;             // 랜덤 이미지 전환 속도 (밀리초)
+
+        // --- 상태 관리 변수 ---
+        let isRunning = false;          // 루프 가동 여부
+        let intervalId = null;          // setInterval ID
+        let currentImageIndex = -1;     // 현재 화면에 표시된 이미지 인덱스 (-1은 초기 상태 00.jpg 의미)
+        let isScanningComplete = false; // 이미지 스캔 완료 여부
+
+        // --- Web Audio API (합성 효과음 생성기) ---
+        let audioCtx = null;
+
+        // 오디오 컨텍스트 초기화 및 잠금 해제 함수
+        function initAudio() {
+            if (!audioCtx) {
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            }
+            if (audioCtx && audioCtx.state === 'suspended') {
+                audioCtx.resume();
+            }
+        }
+
+        // 1) 고속 회전 시 어울리는 '틱-틱' 탁음 효과음 생성
+        function playTickSound() {
+            initAudio();
+            if (!audioCtx) return;
+
+            const now = audioCtx.currentTime;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            
+            osc.type = 'triangle'; // 가볍고 탁한 클릭 톤을 위해 삼각파 사용
+            osc.frequency.setValueAtTime(600, now);
+            osc.frequency.exponentialRampToValueAtTime(80, now + 0.03); // 짧고 빠른 주파수 하강
+            
+            gain.gain.setValueAtTime(0.12, now); // 적정 볼륨 설정
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.03); // 빠르게 감쇄
+            
+            osc.start(now);
+            osc.stop(now + 0.03);
+        }
+
+        // 2) 회전이 멈출 때 어울리는 청명한 '띵' 정지 효과음 생성 (삼화음 합성)
+        function playStopSound() {
+            initAudio();
+            if (!audioCtx) return;
+
+            const now = audioCtx.currentTime;
+            const playTone = (freq, volume, duration) => {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                
+                osc.type = 'sine'; // 부드럽고 맑은 사인파
+                osc.frequency.setValueAtTime(freq, now);
+                
+                gain.gain.setValueAtTime(volume, now);
+                gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+                
+                osc.start(now);
+                osc.stop(now + duration);
+            };
+
+            // 메이저 삼화음 코드 합성을 통해 신비롭고 깔끔한 마감 벨소리 구현
+            playTone(523.25, 0.15, 0.6); // C5 (도)
+            playTone(659.25, 0.10, 0.6); // E5 (미)
+            playTone(783.99, 0.10, 0.6); // G5 (솔)
+        }
+
+        // --- DOM 요소 캐싱 ---
+        const viewerImage = document.getElementById('viewer-image');
+        const appContainer = document.getElementById('app-container');
+        const errorFallback = document.getElementById('error-fallback');
+        const failedPath = document.getElementById('failed-path');
+        const pauseOverlay = document.getElementById('pause-overlay');
+        const overlayIcon = document.getElementById('overlay-icon');
+        const fullscreenBtn = document.getElementById('fullscreen-btn');
+        const fullscreenText = document.getElementById('fullscreen-text');
+
+        // --- 1. 자동 폴더 스캔 및 이미지 사전 로드 ---
+        async function scanAndPreloadImages() {
+            // 루트의 00.jpg 단독 로드
+            const startImg = new Image();
+            startImg.src = DEFAULT_START_IMAGE;
+            preloadedImages[DEFAULT_START_IMAGE] = startImg;
+
+            const scanPromises = [];
+            
+            // 01.jpg ~ 99.jpg 까지 존재 여부를 병렬로 체크 (필요시 검사 범위 확장 가능)
+            for (let i = 1; i <= 99; i++) {
+                const paddedName = String(i).padStart(2, '0') + '.jpg';
+                const unpaddedName = i + '.jpg';
+
+                const probe = (fileName) => {
+                    return new Promise((resolve) => {
+                        const img = new Image();
+                        img.src = IMG_FOLDER + fileName;
+                        img.onload = () => {
+                            preloadedImages[fileName] = img; // 로드 성공 시 캐시에 보관
+                            resolve(fileName);
+                        };
+                        img.onerror = () => {
+                            resolve(null); // 로드 실패 시 무시
+                        };
+                    });
+                };
+
+                scanPromises.push(probe(paddedName));
+                if (paddedName !== unpaddedName) {
+                    scanPromises.push(probe(unpaddedName));
+                }
+            }
+
+            // 모든 비동기 로드가 완료되기를 대기
+            const results = await Promise.all(scanPromises);
+            
+            // 유효한 이미지 파일들만 imageList 배열에 등록
+            results.forEach(res => {
+                if (res && !imageList.includes(res)) {
+                    imageList.push(res);
+                }
+            });
+
+            // 파일명 순 정렬
+            imageList.sort();
+            isScanningComplete = true;
+            console.log(`스캔 및 프리로드 완료! 감지된 이미지 개수: ${imageList.length}개`, imageList);
+        }
+
+        // --- 2. 이미지 변경 함수 ---
+        function displayImage(fileName) {
+            errorFallback.classList.add('hidden');
+            viewerImage.classList.remove('hidden');
+
+            const fullPath = (fileName === DEFAULT_START_IMAGE) ? fileName : IMG_FOLDER + fileName;
+            viewerImage.src = fullPath;
+            viewerImage.alt = fileName;
+        }
+
+        // 이미지 로드 실패 시 예외 처리
+        function handleImageError(imgElement) {
+            imgElement.classList.add('hidden');
+            errorFallback.classList.remove('hidden');
+            failedPath.textContent = imgElement.getAttribute('src');
+        }
+
+        // --- 3. 랜덤 이미지 고속 회전 로직 ---
+        function startRandomLoop() {
+            if (isRunning || !isScanningComplete) return;
+            
+            // 감지된 이미지가 하나도 없다면 실행하지 않음
+            if (imageList.length === 0) {
+                console.warn("img/ 폴더에 감지된 유효한 이미지(.jpg)가 없습니다.");
+                return;
+            }
+
+            initAudio(); // 최초 사용자 반응 발생 시 오디오 시작 허용
+            isRunning = true;
+
+            // 루프 시작
+            intervalId = setInterval(() => {
+                let randomIndex;
+                do {
+                    randomIndex = Math.floor(Math.random() * imageList.length);
+                } while (randomIndex === currentImageIndex && imageList.length > 1);
+
+                currentImageIndex = randomIndex;
+                displayImage(imageList[currentImageIndex]);
+                
+                // 회전할 때 어울리는 틱-틱 사운드 재생
+                playTickSound();
+            }, speedMs);
+        }
+
+        function stopRandomLoop() {
+            if (!isRunning) return;
+
+            isRunning = false;
+            clearInterval(intervalId);
+            intervalId = null;
+
+            // 멈춰 서서 이미지가 정해질 때 정지 효과음 재생
+            playStopSound();
+        }
+
+        // 재생/일시정지 상태 전환 (토글)
+        function toggleState() {
+            if (isRunning) {
+                stopRandomLoop();
+                showOverlayIcon('pause');
+            } else {
+                startRandomLoop();
+                showOverlayIcon('play');
+            }
+        }
+
+        // --- 4. 오버레이 피드백 아이콘 표시 ---
+        let overlayTimeout = null;
+        function showOverlayIcon(type) {
+            if (overlayTimeout) clearTimeout(overlayTimeout);
+
+            if (type === 'play') {
+                overlayIcon.innerHTML = `
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"></path>
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
+                `;
+            } else {
+                overlayIcon.innerHTML = `
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 9v6m4-6v6m7-3a9 9 0 11-18 0 9 9 0 0118 0z"></path>
+                `;
+            }
+
+            pauseOverlay.classList.remove('opacity-0');
+            pauseOverlay.classList.add('opacity-100');
+
+            overlayTimeout = setTimeout(() => {
+                pauseOverlay.classList.remove('opacity-100');
+                pauseOverlay.classList.add('opacity-0');
+            }, 500);
+        }
+
+        // --- 5. 이스터에그 단축키 처리 함수 ---
+        function handleShortcut(fileName) {
+            if (isRunning) {
+                stopRandomLoop();
+            } else {
+                // 이미 정지 상태에서도 지정 키를 누르면 결정음을 출력함
+                playStopSound();
+            }
+            displayImage(fileName);
+            showOverlayIcon('pause');
+        }
+
+        // --- 6. 전체화면 제어 함수 ---
+        function toggleFullscreen() {
+            initAudio(); // 브라우저 권한 활성화용
+            if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen().catch(err => {
+                    console.error(`전체화면 진입 에러: ${err.message}`);
+                });
+            } else {
+                document.exitFullscreen();
+            }
+        }
+
+        // --- 7. 이벤트 리스너 바인딩 ---
+
+        // 키보드 이벤트
+        document.addEventListener('keydown', (e) => {
+            initAudio(); // 브라우저 권한 활성화용
+            if (e.code === 'Space' || e.key === ' ') {
+                e.preventDefault();
+                toggleState();
+            }
+            // 이스터에그 숫자키 매핑
+            else if (e.key === '1') {
+                handleShortcut('01.jpg');
+            }
+            else if (e.key === '2') {
+                handleShortcut('19.jpg');
+            }
+            else if (e.key === '3') {
+                handleShortcut('05.jpg');
+            }
+        });
+
+        // 모바일/PC 클릭 및 터치 이벤트
+        appContainer.addEventListener('click', (e) => {
+            initAudio(); // 브라우저 권한 활성화용
+            // 버튼 요소(전체화면 버튼) 클릭 시에는 이미지 재생/정지가 토글되지 않도록 방지
+            if (e.target.closest('#fullscreen-btn')) return;
+            toggleState();
+        });
+
+        // 전체화면 버튼 클릭 이벤트
+        fullscreenBtn.addEventListener('click', (e) => {
+            e.stopPropagation(); // 이미지 클릭 이벤트 전이 방지
+            toggleFullscreen();
+        });
+
+        // 전체화면 상태 변경 감지하여 텍스트 스위칭
+        document.addEventListener('fullscreenchange', () => {
+            if (document.fullscreenElement) {
+                fullscreenText.textContent = "전체화면 해제";
+                fullscreenBtn.setAttribute('title', '전체화면 해제');
+            } else {
+                fullscreenText.textContent = "전체화면";
+                fullscreenBtn.setAttribute('title', '전체화면 토글');
+            }
+        });
+
+        // --- 8. 초기화 실행 ---
+        window.onload = function() {
+            // 1) 최초 화면 이미지 설정 (루트에 위치한 00.jpg)
+            displayImage(DEFAULT_START_IMAGE);
+
+            // 2) 모든 이미지 스캔 및 사전 로드 실행 (img/ 폴더의 모든 유효 파일 동적 파악)
+            scanAndPreloadImages();
+        };
+    </script>
+</body>
+</html>
